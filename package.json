@@ -1,0 +1,41 @@
+{
+  "name": "openwrt-mcp-server",
+  "version": "1.0.0",
+  "description": "MCP Server for managing OpenWrt router devices",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "openwrt-mcp-server": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "ts-node src/index.ts",
+    "start": "node dist/index.js",
+    "start:http": "node dist/index.js --http",
+    "watch": "tsc --watch"
+  },
+  "keywords": [
+    "mcp",
+    "openwrt",
+    "router",
+    "ssh",
+    "network"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "serialport": "^13.0.0",
+    "ssh2": "^1.16.0",
+    "zod": "^3.24.4"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.15.3",
+    "@types/ssh2": "^1.15.5",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.8.3"
+  }
+}

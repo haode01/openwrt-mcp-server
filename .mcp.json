@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "openwrt": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["F:/workspace/study/ai/kaifa-openwrt/openwrt-mcp-server/dist/index.js"]
+    }
+  }
+}

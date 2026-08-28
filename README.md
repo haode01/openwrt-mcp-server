@@ -5,7 +5,7 @@
 ## 功能
 
 ### 连接管理
-- **connect_router** — 通过 SSH 连接到 OpenWrt 路由器
+- **connect_router** — 可通过 SSH 和serial连接到 OpenWrt 路由器
 - **disconnect_router** — 断开当前连接
 - **connection_status** — 查看连接状态
 

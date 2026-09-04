@@ -5,9 +5,9 @@ import { executeCommand, uploadFile, uploadLargeFile, downloadFile, executeBatch
 // ========== File Change History ==========
 interface FileChangeRecord {
   timestamp: string;
-  operation: "write" | "patch" | "sed" | "chmod" | "delete";
+  operation: "write" | "patch" | "chmod" | "delete";
   summary: string;
-  details?: string;  // e.g. sed expressions, patch hunks, or content snippet
+  details?: string;  // e.g. patch content or content snippet
 }
 
 const fileHistory: Map<string, FileChangeRecord[]> = new Map();
@@ -33,81 +33,155 @@ function recordFileChange(
   fileHistory.set(filePath, records);
 }
 
-interface DiffHunk {
-  oldStart: number;
-  oldCount: number;
-  newStart: number;
-  newCount: number;
-  oldLines: string[];  // lines expected in original (context + removed)
-  newLines: string[];  // lines for the result (context + added)
-}
+// Lua script uploaded to and executed on the device to apply a unified diff
+// patch in place. Running the patch on-device avoids the download-then-reupload
+// round trip of the whole target file, which is slow and unreliable for large
+// files. The patch is passed as a separate file (never inline as an argument),
+// so arbitrary patch content is handled safely.
+const APPLY_PATCH_LUA = `local target, patchfile, dry_flag = ...
+local dry_run = (dry_flag == "--dry-run")
 
-function parseUnifiedDiff(patch: string): DiffHunk[] {
-  const lines = patch.split("\n");
-  const hunks: DiffHunk[] = [];
-  let i = 0;
+local function read_all(path)
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local s = f:read("*a")
+  f:close()
+  return s
+end
 
-  while (i < lines.length) {
-    // Skip --- / +++ headers and other non-hunk lines
-    const hunkMatch = lines[i].match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
-    if (!hunkMatch) {
-      i++;
-      continue;
+local function split_lines(s)
+  local t = {}
+  local pos = 1
+  while true do
+    local i = s:find("\\n", pos, true)
+    if not i then
+      t[#t + 1] = s:sub(pos)
+      break
+    end
+    t[#t + 1] = s:sub(pos, i - 1)
+    pos = i + 1
+  end
+  return t
+end
+
+local function copy_file(src, dst)
+  local f = io.open(src, "rb")
+  if not f then return false end
+  local d = io.open(dst, "wb")
+  if not d then f:close() return false end
+  d:write(f:read("*a"))
+  f:close()
+  d:close()
+  return true
+end
+
+local content = read_all(target)
+if content == nil then
+  io.stderr:write("ERROR: cannot read target file: " .. target)
+  os.exit(1)
+end
+
+local patch = read_all(patchfile)
+if patch == nil then
+  io.stderr:write("ERROR: cannot read patch file: " .. patchfile)
+  os.exit(1)
+end
+
+local hunks = {}
+local plines = split_lines(patch)
+local i = 1
+while i <= #plines do
+  local os_, oc, ns, nc = plines[i]:match("^@@%s+%-(%d+),?(%d*)%s+%+(%d+),?(%d*)%s+@@")
+  if os_ then
+    local oldLines = {}
+    local newLines = {}
+    i = i + 1
+    while i <= #plines and not plines[i]:match("^@@") do
+      local l = plines[i]
+      local c = l:byte(1)
+      if c == 45 then
+        oldLines[#oldLines + 1] = l:sub(2)
+      elseif c == 43 then
+        newLines[#newLines + 1] = l:sub(2)
+      elseif c == 32 then
+        oldLines[#oldLines + 1] = l:sub(2)
+        newLines[#newLines + 1] = l:sub(2)
+      elseif l == "" then
+        oldLines[#oldLines + 1] = ""
+        newLines[#newLines + 1] = ""
+      elseif c == 92 then
+        -- no-newline marker line: skip
+      else
+        oldLines[#oldLines + 1] = l
+        newLines[#newLines + 1] = l
+      end
+      i = i + 1
+    end
+    hunks[#hunks + 1] = {
+      oldStart = tonumber(os_),
+      oldCount = tonumber(oc) or 1,
+      newStart = tonumber(ns),
+      newCount = tonumber(nc) or 1,
+      oldLines = oldLines,
+      newLines = newLines,
     }
+  else
+    i = i + 1
+  end
+end
 
-    const oldStart = parseInt(hunkMatch[1]);
-    const oldCount = hunkMatch[2] !== undefined ? parseInt(hunkMatch[2]) : 1;
-    const newStart = parseInt(hunkMatch[3]);
-    const newCount = hunkMatch[4] !== undefined ? parseInt(hunkMatch[4]) : 1;
+if #hunks == 0 then
+  io.stderr:write("ERROR: no valid hunks found in patch (need @@ headers)")
+  os.exit(1)
+end
 
-    const oldLines: string[] = [];
-    const newLines: string[] = [];
-    i++;
+table.sort(hunks, function(a, b) return a.oldStart > b.oldStart end)
 
-    while (i < lines.length && !lines[i].startsWith("@@")) {
-      const line = lines[i];
-      if (line.startsWith("-")) {
-        oldLines.push(line.substring(1));
-      } else if (line.startsWith("+")) {
-        newLines.push(line.substring(1));
-      } else if (line.startsWith(" ") || line === "") {
-        // Context line (or empty line treated as context)
-        const content = line.startsWith(" ") ? line.substring(1) : line;
-        oldLines.push(content);
-        newLines.push(content);
-      } else if (line.startsWith("\\")) {
-        // "\ No newline at end of file" — skip
-      } else {
-        // Unknown line — treat as context
-        oldLines.push(line);
-        newLines.push(line);
-      }
-      i++;
-    }
+local resultLines = split_lines(content)
+local applied = 0
 
-    hunks.push({ oldStart, oldCount, newStart, newCount, oldLines, newLines });
-  }
+for _, hunk in ipairs(hunks) do
+  local startIdx = hunk.oldStart - 1
+  if startIdx < 0 or startIdx + #hunk.oldLines > #resultLines then
+    io.stderr:write("ERROR: line range out of bounds (file has " .. #resultLines .. " lines, hunk expects " .. hunk.oldStart .. "-" .. (hunk.oldStart + #hunk.oldLines - 1) .. ")")
+    os.exit(1)
+  end
+  for j = 1, #hunk.oldLines do
+    local expected = hunk.oldLines[j]
+    local actual = resultLines[startIdx + j]
+    if expected ~= actual then
+      io.stderr:write("ERROR: context mismatch at line " .. (hunk.oldStart + j - 1))
+      os.exit(1)
+    end
+  end
+  local merged = {}
+  for k = 1, startIdx do merged[#merged + 1] = resultLines[k] end
+  for k = 1, #hunk.newLines do merged[#merged + 1] = hunk.newLines[k] end
+  for k = startIdx + #hunk.oldLines + 1, #resultLines do merged[#merged + 1] = resultLines[k] end
+  resultLines = merged
+  applied = applied + 1
+end
 
-  return hunks;
-}
+if dry_run then
+  print("Dry run OK - " .. applied .. " hunk(s) can be applied cleanly")
+  os.exit(0)
+end
 
-function verifyContext(fileLines: string[], hunk: DiffHunk): string | null {
-  const startIdx = hunk.oldStart - 1;
+if not copy_file(target, target .. ".bak") then
+  io.stderr:write("ERROR: failed to create backup " .. target .. ".bak")
+  os.exit(1)
+end
 
-  if (startIdx < 0 || startIdx + hunk.oldLines.length > fileLines.length) {
-    return `Line range out of bounds: file has ${fileLines.length} lines, hunk expects lines ${hunk.oldStart}-${hunk.oldStart + hunk.oldLines.length - 1}`;
-  }
+local out = io.open(target, "wb")
+if not out then
+  io.stderr:write("ERROR: cannot write target file: " .. target)
+  os.exit(1)
+end
+out:write(table.concat(resultLines, "\\n"))
+out:close()
 
-  for (let i = 0; i < hunk.oldLines.length; i++) {
-    const expected = hunk.oldLines[i];
-    const actual = fileLines[startIdx + i];
-    if (expected !== actual) {
-      return `Context mismatch at line ${hunk.oldStart + i}:\n  expected: ${JSON.stringify(expected)}\n  actual:   ${JSON.stringify(actual)}`;
-    }
-  }
-
-  return null;
-}
+print("Patch applied successfully (" .. applied .. " hunk(s))")
+`;
 
 export function registerFileTools(server: McpServer) {
   server.tool(
@@ -321,7 +395,7 @@ export function registerFileTools(server: McpServer) {
 
   server.tool(
     "file_patch",
-    "Apply a unified diff patch to a file on the OpenWrt router. The patch is parsed and applied on the MCP server side — no 'patch' command needed on the router. Supports standard unified diff format (output of 'diff -u').",
+    "Apply a unified diff patch to a file on the OpenWrt router. The patch is applied on-device by a Lua script (no 'patch' command or whole-file re-upload needed), which is safe for large files. Supports standard unified diff format (output of 'diff -u').",
     {
       path: z.string().describe("Absolute path to the target file on the router"),
       patch: z.string().describe("Unified diff patch content with @@ hunk headers. Context lines must match the file."),
@@ -329,218 +403,45 @@ export function registerFileTools(server: McpServer) {
     },
     async ({ path, patch, dry_run }) => {
       try {
-        // Download original file
-        const original = await downloadFile(path);
-        const originalLines = original.split("\n");
+        const ts = Date.now();
+        const patchFile = `/tmp/.mcp_patch_${ts}.patch`;
+        const luaFile = `/tmp/.mcp_patch_${ts}.lua`;
 
-        // Parse unified diff hunks
-        const hunks = parseUnifiedDiff(patch);
-        if (hunks.length === 0) {
+        // Upload the patch and the Lua applier to the device (base64 write is
+        // safe for arbitrary patch content), then apply on-device.
+        await uploadFile(patch, patchFile);
+        await uploadFile(APPLY_PATCH_LUA, luaFile);
+
+        const dryRunArg = dry_run ? " --dry-run" : "";
+        const result = await executeCommand(
+          `lua '${luaFile}' '${path}' '${patchFile}'${dryRunArg}`,
+          60000
+        );
+
+        // Always clean up temp files
+        await executeCommand(`rm -f '${patchFile}' '${luaFile}'`).catch(() => {});
+
+        if (result.code !== 0) {
           return {
-            content: [{ type: "text", text: "Error: No valid hunks found in patch. Ensure it has @@ -a,b +c,d @@ headers." }],
+            content: [{ type: "text", text: result.stderr || result.stdout || "Patch failed" }],
             isError: true,
           };
         }
 
-        // Apply hunks (in reverse order to preserve line numbers)
-        const sortedHunks = [...hunks].sort((a, b) => b.oldStart - a.oldStart);
-        let resultLines = [...originalLines];
-        const applied: string[] = [];
-
-        for (const hunk of sortedHunks) {
-          // Verify context lines match
-          const mismatch = verifyContext(resultLines, hunk);
-          if (mismatch) {
-            return {
-              content: [{
-                type: "text",
-                text: `Patch failed at hunk @@ -${hunk.oldStart},${hunk.oldCount} +${hunk.newStart},${hunk.newCount} @@\n${mismatch}`,
-              }],
-              isError: true,
-            };
-          }
-
-          // Apply: remove old lines, insert new lines
-          const startIdx = hunk.oldStart - 1;
-          resultLines.splice(startIdx, hunk.oldCount, ...hunk.newLines);
-          applied.unshift(`@@ -${hunk.oldStart},${hunk.oldCount} +${hunk.newStart},${hunk.newCount} @@`);
+        if (!dry_run) {
+          recordFileChange(path, "patch", "Applied patch on-device (lua)", patch);
         }
-
-        if (dry_run) {
-          return {
-            content: [{
-              type: "text",
-              text: `Dry run OK — ${applied.length} hunk(s) can be applied cleanly:\n${applied.join("\n")}`,
-            }],
-          };
-        }
-
-        // Backup and upload modified file
-        await executeCommand(`cp '${path}' '${path}.bak'`);
-        const newContent = resultLines.join("\n");
-        const size = Buffer.byteLength(newContent);
-        if (size > 64 * 1024) {
-          await uploadLargeFile(newContent, path);
-        } else {
-          await uploadFile(newContent, path);
-        }
-
-        recordFileChange(path, "patch", `Applied ${applied.length} hunk(s)`, applied.join("\n"));
-        return {
-          content: [{
-            type: "text",
-            text: `Patch applied successfully (${applied.length} hunk(s)):\n${applied.join("\n")}\nBackup saved as ${path}.bak`,
-          }],
-        };
+        return { content: [{ type: "text", text: result.stdout.trim() || "Patch applied" }] };
       } catch (err: any) {
         return { content: [{ type: "text", text: `Error: ${err.message}` }], isError: true };
       }
     }
   );
 
-  // ========== Sed Batch Editing ==========
-  // Per-file queue: { "/etc/config/network": ["s/old/new/g", "5d", ...] }
-  const sedQueue: Map<string, string[]> = new Map();
-
-  server.tool(
-    "sed_add",
-    "Add one or more sed expressions to the batch queue for a file. Expressions are NOT executed immediately — they accumulate until sed_execute is called. This allows building up complex multi-edit operations efficiently.",
-    {
-      path: z.string().describe("Absolute path to the target file on the router"),
-      expressions: z.array(z.string()).describe(
-        "Array of sed expressions to queue. Examples: " +
-        "'s/old/new/g' (substitute), " +
-        "'5d' (delete line 5), " +
-        "'3i\\\\new line' (insert before line 3), " +
-        "'$a\\\\appended line' (append at end), " +
-        "'10,20s/foo/bar/' (substitute in line range)"
-      ),
-    },
-    async ({ path, expressions }) => {
-      const existing = sedQueue.get(path) || [];
-      existing.push(...expressions);
-      sedQueue.set(path, existing);
-
-      const total = existing.length;
-      const allFiles = Array.from(sedQueue.keys());
-      return {
-        content: [{
-          type: "text",
-          text: `Queued ${expressions.length} expression(s) for ${path} (total: ${total} pending)\n` +
-            `Files in queue: ${allFiles.join(", ")}\n` +
-            `New expressions:\n${expressions.map((e, i) => `  ${total - expressions.length + i + 1}. ${e}`).join("\n")}`,
-        }],
-      };
-    }
-  );
-
-  server.tool(
-    "sed_preview",
-    "Preview all pending sed expressions in the batch queue. Optionally preview the result on a specific file (dry run with sed, no modification).",
-    {
-      path: z.string().optional().describe("If provided, show queue for this file only and preview the sed output (dry run)"),
-    },
-    async ({ path }) => {
-      if (path) {
-        const exprs = sedQueue.get(path);
-        if (!exprs || exprs.length === 0) {
-          return { content: [{ type: "text", text: `No pending sed expressions for ${path}` }] };
-        }
-
-        // Build sed command for dry run (output to stdout, don't modify file)
-        const sedArgs = exprs.map((e) => `-e '${e.replace(/'/g, "'\\''")}'`).join(" ");
-        const cmd = `sed ${sedArgs} '${path}'`;
-        const result = await executeCommand(cmd, 30000);
-
-        let text = `Pending for ${path} (${exprs.length} expressions):\n`;
-        text += exprs.map((e, i) => `  ${i + 1}. ${e}`).join("\n");
-        text += "\n\n--- Preview (dry run output) ---\n";
-        if (result.code !== 0) {
-          text += `[ERROR] ${result.stderr}`;
-        } else {
-          text += result.stdout;
-        }
-        return { content: [{ type: "text", text }] };
-      }
-
-      // Show all queues
-      if (sedQueue.size === 0) {
-        return { content: [{ type: "text", text: "Sed queue is empty. Use sed_add to queue expressions." }] };
-      }
-
-      let text = `Sed batch queue (${sedQueue.size} file(s)):\n`;
-      for (const [filePath, exprs] of sedQueue) {
-        text += `\n=== ${filePath} (${exprs.length} expressions) ===\n`;
-        text += exprs.map((e, i) => `  ${i + 1}. ${e}`).join("\n") + "\n";
-      }
-      return { content: [{ type: "text", text }] };
-    }
-  );
-
-  server.tool(
-    "sed_execute",
-    "Execute all pending sed expressions in the batch queue. Each file is edited in-place with a backup (.sed.bak). All expressions for a file are combined into a single sed command for atomicity.",
-    {
-      path: z.string().optional().describe("If provided, only execute expressions for this file. Otherwise execute all files in queue."),
-    },
-    async ({ path }) => {
-      const filesToProcess = path
-        ? (sedQueue.has(path) ? [[path, sedQueue.get(path)!] as const] : [])
-        : Array.from(sedQueue.entries());
-
-      if (filesToProcess.length === 0) {
-        return { content: [{ type: "text", text: path ? `No pending expressions for ${path}` : "Sed queue is empty." }] };
-      }
-
-      const results: string[] = [];
-
-      for (const [filePath, exprs] of filesToProcess) {
-        // Backup
-        await executeCommand(`cp '${filePath}' '${filePath}.sed.bak'`);
-
-        // Build and execute sed -i
-        const sedArgs = exprs.map((e) => `-e '${e.replace(/'/g, "'\\''")}'`).join(" ");
-        const cmd = `sed -i ${sedArgs} '${filePath}'`;
-        const result = await executeCommand(cmd, 30000);
-
-        if (result.code !== 0) {
-          // Restore backup on failure
-          await executeCommand(`mv '${filePath}.sed.bak' '${filePath}'`).catch(() => {});
-          results.push(`[FAIL] ${filePath}: ${result.stderr}`);
-        } else {
-          recordFileChange(filePath, "sed", `Applied ${exprs.length} sed expression(s)`, exprs.join("\n"));
-          results.push(`[OK] ${filePath}: ${exprs.length} expression(s) applied. Backup: ${filePath}.sed.bak`);
-          // Remove from queue on success
-          sedQueue.delete(filePath);
-        }
-      }
-
-      return { content: [{ type: "text", text: results.join("\n") }] };
-    }
-  );
-
-  server.tool(
-    "sed_clear",
-    "Clear pending sed expressions from the batch queue.",
-    {
-      path: z.string().optional().describe("If provided, clear only this file's queue. Otherwise clear all."),
-    },
-    async ({ path }) => {
-      if (path) {
-        const had = sedQueue.has(path);
-        sedQueue.delete(path);
-        return { content: [{ type: "text", text: had ? `Cleared queue for ${path}` : `No queue for ${path}` }] };
-      }
-      const count = sedQueue.size;
-      sedQueue.clear();
-      return { content: [{ type: "text", text: `Cleared all queues (${count} file(s))` }] };
-    }
-  );
-
   // ========== File Change History ==========
   server.tool(
     "file_history",
-    "View modification history for files on the router. Shows all changes made through MCP tools (write, patch, sed, chmod, delete) with timestamps and details.",
+    "View modification history for files on the router. Shows all changes made through MCP tools (write, patch, chmod, delete) with timestamps and details.",
     {
       path: z.string().optional().describe("If provided, show history for this file only. Otherwise list all tracked files."),
       last: z.number().default(10).describe("Number of recent records to show (default 10)"),

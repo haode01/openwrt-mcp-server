@@ -1,7 +1,4 @@
 import { Client, ConnectConfig, ClientChannel } from "ssh2";
-import * as fs from "fs";
-import * as os from "os";
-import * as path from "path";
 
 export interface RouterConnection {
   host: string;
@@ -131,32 +128,7 @@ export async function uploadFile(
     throw new Error("Not connected to any router. Use connect_router first.");
   }
 
-  // Pipe content directly via SSH exec channel stdin (no SFTP needed)
-  return new Promise((resolve, reject) => {
-    currentConnection!.exec(`cat > '${remotePath}'`, (err, stream: ClientChannel) => {
-      if (err) {
-        reject(err);
-        return;
-      }
-
-      let stderr = "";
-
-      stream.on("close", (code: number) => {
-        if (code === 0) {
-          resolve(`File written to ${remotePath}`);
-        } else {
-          reject(new Error(`File write failed (code ${code}): ${stderr}`));
-        }
-      });
-
-      stream.stderr.on("data", (data: Buffer) => {
-        stderr += data.toString();
-      });
-
-      // Write content to stdin and close
-      stream.end(localContent);
-    });
-  });
+  return uploadViaBase64(localContent, remotePath);
 }
 
 export async function downloadFile(remotePath: string, timeout: number = 60000): Promise<string> {
@@ -231,7 +203,9 @@ export async function executeBatch(
 }
 
 /**
- * Upload large file: save to local temp, stream via SSH stdin.
+ * Upload large file: encode as base64 and decode on the router. This avoids the
+ * fragile `cat > file` + stdin-pipe pattern, whose channel `close` event never
+ * fires reliably under dropbear (causing tool calls to hang until timeout).
  */
 export async function uploadLargeFile(
   localContent: string,
@@ -241,36 +215,61 @@ export async function uploadLargeFile(
     throw new Error("Not connected to any router. Use connect_router first.");
   }
 
-  const tmpFile = path.join(os.tmpdir(), `.mcp_upload_${Date.now()}`);
-  try {
-    fs.writeFileSync(tmpFile, localContent, "utf-8");
+  return uploadViaBase64(localContent, remotePath);
+}
 
-    return await new Promise((resolve, reject) => {
-      currentConnection!.exec(`cat > '${remotePath}'`, (err, stream: ClientChannel) => {
-        if (err) {
-          reject(err);
-          return;
-        }
+// Max base64 characters inlined into a single shell command. dropbear/OpenWrt
+// handle 500KB+ command lines fine, so this is a conservative safety margin.
+const B64_CHUNK_SIZE = 256 * 1024;
 
-        let stderr = "";
+async function uploadViaBase64(
+  localContent: string,
+  remotePath: string
+): Promise<string> {
+  const buf = Buffer.from(localContent, "utf-8");
+  const b64 = buf.toString("base64");
 
-        stream.on("close", (code: number) => {
-          if (code === 0) {
-            resolve(`File written to ${remotePath} (${(fs.statSync(tmpFile).size / 1024).toFixed(1)}KB)`);
-          } else {
-            reject(new Error(`File write failed (code ${code}): ${stderr}`));
-          }
-        });
-
-        stream.stderr.on("data", (data: Buffer) => {
-          stderr += data.toString();
-        });
-
-        const readStream = fs.createReadStream(tmpFile);
-        readStream.pipe(stream);
-      });
-    });
-  } finally {
-    try { fs.unlinkSync(tmpFile); } catch (_) {}
+  // Small file: single self-contained command. base64 contains no shell-special
+  // characters (A-Za-z0-9+/=), so it is safe to inline inside single quotes.
+  if (b64.length <= B64_CHUNK_SIZE) {
+    const result = await executeCommand(
+      `printf '%s' '${b64}' | base64 -d > '${remotePath}'`,
+      60000
+    );
+    if (result.code !== 0) {
+      throw new Error(`File write failed: ${result.stderr || "decode error"}`);
+    }
+    return `File written to ${remotePath} (${(buf.length / 1024).toFixed(1)}KB)`;
   }
+
+  // Large file: accumulate base64 into a temp file chunk by chunk, then decode
+  // and atomically move into place.
+  const tmpB64 = `${remotePath}.mcp-b64.${Date.now()}`;
+  await executeCommand(`rm -f '${tmpB64}'`).catch(() => {});
+
+  for (let i = 0; i < b64.length; i += B64_CHUNK_SIZE) {
+    const chunk = b64.slice(i, i + B64_CHUNK_SIZE);
+    const result = await executeCommand(
+      `printf '%s' '${chunk}' >> '${tmpB64}'`,
+      60000
+    );
+    if (result.code !== 0) {
+      await executeCommand(`rm -f '${tmpB64}'`).catch(() => {});
+      throw new Error(
+        `File write failed (chunk ${Math.floor(i / B64_CHUNK_SIZE) + 1}): ${result.stderr || "write error"}`
+      );
+    }
+  }
+
+  const tmpOut = `${remotePath}.mcp-out.${Date.now()}`;
+  const decode = await executeCommand(
+    `base64 -d '${tmpB64}' > '${tmpOut}' && mv '${tmpOut}' '${remotePath}' && rm -f '${tmpB64}'`,
+    120000
+  );
+  if (decode.code !== 0) {
+    await executeCommand(`rm -f '${tmpB64}' '${tmpOut}'`).catch(() => {});
+    throw new Error(`File write failed (decode): ${decode.stderr || "decode error"}`);
+  }
+
+  return `File written to ${remotePath} (${(buf.length / 1024).toFixed(1)}KB)`;
 }
